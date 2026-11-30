@@ -90,6 +90,16 @@ export const EVALUATION_SCOPE_NAMES = [
 export const log = new Logger({name: 'reverse-proxy-middleware'})
 
 // region forwarder
+/**
+ * Runs all state apis of given forwarder: evaluates their pre expressions,
+ * requests used state apis and evaluates their post expressions. Ends the
+ * response when an expression returns a status code.
+ * @param request - Buffered incoming request.
+ * @param response - Response to the client.
+ * @param forwarder - Forwarder whose state apis should be applied.
+ * @returns Promise resolving to an object indicating whether the request
+ * should be forwarded and holding the resulting state api scope.
+ */
 export const applyStateAPIs = async (
     request: BufferedHTTPServerRequest,
     response: HTTPServerResponse,
@@ -259,6 +269,14 @@ export const applyStateAPIs = async (
 
     return {result: true, scope: stateAPIScope}
 }
+/**
+ * Determines the first forwarder (sorted by name) whose use expression matches
+ * given request.
+ * @param request - Buffered incoming request.
+ * @param response - Response to the client.
+ * @param forwarders - Forwarders to check.
+ * @returns Determined forwarder or "null" if none matches.
+ */
 export const determineForwarder = (
     request: BufferedHTTPServerRequest,
     response: HTTPServerResponse,
@@ -292,6 +310,12 @@ export const determineForwarder = (
 
     return null
 }
+/**
+ * Merges each forwarder with the base forwarder and compiles its header
+ * transformations, state api expressions and use expression into functions.
+ * @param forwarders - Forwarder configurations including the base one.
+ * @returns Mapping of resolved forwarders without the base one.
+ */
 export const resolveForwarders = (
     forwarders: Forwarders
 ): ResolvedForwarders => {
@@ -488,6 +512,11 @@ export const resolveForwarders = (
     return resolvedForwarders
 }
 // endregion
+/**
+ * Extracts the body of given buffered json request and stores the raw body
+ * and its parsed content into the request's socket buffer.
+ * @param bufferedRequest - Buffered request to enrich.
+ */
 export const addParsedContentToRequest = (
     bufferedRequest: BufferedHTTPServerRequest
 ): void => {
@@ -509,6 +538,14 @@ export const addParsedContentToRequest = (
             void log.warn('Error parsing given request.', bufferedRequest)
         }
 }
+/**
+ * Applies given header transformations to given raw http message content by
+ * adding, replacing or removing headers.
+ * @param content - Raw http message content.
+ * @param headerTransformations - Transformations to apply.
+ * @param parameters - Evaluation parameters for the transformation functions.
+ * @returns Transformed content.
+ */
 export const transformHeaders = (
     content: string,
     headerTransformations: Array<ResolvedHeaderTransformation>,
@@ -587,6 +624,15 @@ export const transformHeaders = (
 
     return content
 }
+/**
+ * Forwards given buffered request to the forwarder's backend and pipes the
+ * (optionally header transformed) backend response back to the client.
+ * @param request - Buffered incoming request.
+ * @param response - Response to the client.
+ * @param forwarder - Forwarder to use.
+ * @param stateAPIScope - Results of the applied state apis.
+ * @returns Promise resolving when the backend connection has been closed.
+ */
 export const reverseProxyBufferedRequest = async (
     request: BufferedHTTPServerRequest,
     response: HTTPServerResponse,
@@ -684,6 +730,9 @@ export const reverseProxyBufferedRequest = async (
             obsolete. Without header transformations the request is finished
             when the backend connection has been closed.
         */
+        /**
+         * Destroys the backend connection.
+         */
         const onClientClose = (): void => {
             serverSocket.destroy()
         }
@@ -873,6 +922,11 @@ export const createServer = (
     forwarders: ResolvedForwarders =
     resolveForwarders(configuration.forwarders)
 ): Server => {
+    /**
+     * Delegates incoming requests to the request handler.
+     * @param request - Incoming request.
+     * @param response - Response to the client.
+     */
     const onIncomingMessage = (
         request: HTTPServerRequest, response: HTTPServerResponse
     ): void => {

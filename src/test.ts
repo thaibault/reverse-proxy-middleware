@@ -72,10 +72,20 @@ import reverseProxyBufferedRequest, {
 // endregion
 const {configuration: BASE_CONFIGURATION} = packageConfiguration
 
+/**
+ * Use expression always matching.
+ * @returns Always "true".
+ */
 const positiveUseExpression = () => true
 
 log.level = 'error'
 // region mocks
+/**
+ * Creates a buffered request mock.
+ * @param data - Raw request chunks.
+ * @param headers - Request headers.
+ * @returns Request mock.
+ */
 const createRequest = (
     data: Array<string> = [], headers: Record<string, string> = {}
 ): BufferedHTTPServerRequest => ({
@@ -84,6 +94,11 @@ const createRequest = (
         buffer: {data: data.map((item) => Buffer.from(item)), finished: true}
     }
 }) as unknown as BufferedHTTPServerRequest
+/**
+ * Creates a response mock with a mocked "end" method.
+ * @param socket - Socket to use.
+ * @returns Response mock.
+ */
 const createResponse = (
     socket: PassThrough = new PassThrough()
 ): HTTPServerResponse & {endMock: ReturnType<typeof jest.fn>} => {
@@ -93,6 +108,12 @@ const createResponse = (
         end: endMock, endMock, socket, statusCode: 200
     } as unknown as HTTPServerResponse & {endMock: ReturnType<typeof jest.fn>}
 }
+/**
+ * Resolves given forwarder configuration based on the base configuration
+ * without state apis.
+ * @param forwarder - Forwarder configuration.
+ * @returns Resolved forwarder.
+ */
 const createForwarder = (
     forwarder: Forwarders[string] & Record<string, unknown>
 ): ResolvedForwarder => resolveForwarders({
@@ -110,6 +131,10 @@ const PARAMETERS = [
 // NOTE: Self-signed certificate for "localhost" with its private key.
 const CERTIFICATE_PATH = resolvePath('test/certificate.pem')
 const PRIVATE_KEY_PATH = resolvePath('test/key.pem')
+/**
+ * Determines a local port no server is listening on.
+ * @returns A promise resolving to the port number.
+ */
 const getClosedPort = async (): Promise<number> => {
     const server = createNetServer()
     await new Promise<void>((resolve): void => {
@@ -173,7 +198,15 @@ describe('helper', (): void => {
         ]
     )
     test('resolveForwarders compiles expressions', (): void => {
+        /**
+         * Dummy source function.
+         * @returns The string "a".
+         */
         const sourceFunction = () => 'a'
+        /**
+         * Dummy target function.
+         * @returns The string "b".
+         */
         const targetFunction = () => 'b'
         const forwarder = createForwarder({
             headerTransformations: {
@@ -401,6 +434,11 @@ describe('helper', (): void => {
             'provides request and parsing errors to post expressions',
             async (): Promise<void> => {
                 const errors: Array<Error | null | undefined> = []
+                /**
+                 * Post expression recording the error parameter.
+                 * @param parameters - Evaluation parameters.
+                 * @returns Always "null".
+                 */
                 const post = (...parameters: EvaluationParameters) => {
                     errors.push(parameters[
                         UTILITY_SCOPE_VALUES.length + 1
@@ -458,6 +496,12 @@ describe('helper', (): void => {
     })
     // endregion
     // region transformHeaders
+    /**
+     * Creates a resolved header transformation returning given values.
+     * @param source - Value the source function returns.
+     * @param target - Value the target function returns.
+     * @returns Header transformation.
+     */
     const transformation = (
         source: unknown, target: unknown
     ): ResolvedHeaderTransformation => ({
@@ -566,6 +610,11 @@ describe('helper', (): void => {
             })
         })
 
+        /**
+         * Reads the next data chunk from given socket.
+         * @param socket - Socket to read from.
+         * @returns A promise resolving to the read chunk as string.
+         */
         const readResponse = (socket: PassThrough): Promise<string> =>
             new Promise((resolve): void => {
                 socket.once('data', (data: Buffer): void => {
@@ -839,6 +888,12 @@ describe('helper', (): void => {
         )
     })
     describe('createServer', (): void => {
+        /**
+         * Creates a configuration based on the base configuration with a
+         * random port.
+         * @param configuration - Configuration to merge in.
+         * @returns Configuration.
+         */
         const getConfiguration = (
             configuration: Partial<Configuration> = {}
         ): Configuration => ({
@@ -854,6 +909,13 @@ describe('helper', (): void => {
         afterEach(async (): Promise<void> => {
             await Promise.all(cleanups.splice(0).map((cleanup) => cleanup()))
         })
+        /**
+         * Registers given server to be closed after the current test.
+         * @param server - Server to close.
+         * @param server.close - Method to close the server.
+         * @param server.closeAllConnections - Optional method to close all
+         * open connections.
+         */
         const closeServerAfterTest = (server: {
             close: (callback: () => void) => unknown
             closeAllConnections?: () => void
