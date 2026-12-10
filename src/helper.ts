@@ -88,6 +88,9 @@ export const EVALUATION_SCOPE_NAMES = [
 ] as const
 
 export const log = new Logger({name: 'reverse-proxy-middleware'})
+// NOTE: Headers controlling the persistence of a connection.
+export const HOP_BY_HOP_CONNECTION_HEADERS =
+    /\r?\n(connection|keep-alive|proxy-connection):[^\r\n]*/gi
 
 // region forwarder
 /**
@@ -737,13 +740,25 @@ export const reverseProxyBufferedRequest = async (
             serverSocket.destroy()
         }
         clientSocket.once('close', onClientClose)
+        let connected = false
         serverSocket.on('close', (): void => {
             clientSocket.off('close', onClientClose)
+
+            /*
+                NOTE: Each client connection serves exactly one request (see
+                "createServer"), so the client connection is finished when
+                the backend has sent its response. Failed connections are
+                answered by the request handler instead.
+            */
+            if (connected)
+                clientSocket.end()
 
             resolve()
         })
 
         serverSocket.on('connect', () => {
+            connected = true
+
             let headerProcessed = false
             for (const buffer of request.socket.buffer.data) {
                 if (!headerProcessed) {
@@ -756,6 +771,18 @@ export const reverseProxyBufferedRequest = async (
                     if (forwarder.tls)
                         // NOTE: TLS support was introduced in version 1.1.
                         content = content.replace(/HTTP\/1\.0/i, 'HTTP/1.1')
+
+                    /*
+                        NOTE: The backend connection is used for this request
+                        only, so the backend has to close it after responding.
+                    */
+                    const headerEndIndex: number = content.search(/\r?\n\r?\n/)
+                    if (headerEndIndex !== -1)
+                        content =
+                            content.substring(0, headerEndIndex)
+                                .replace(HOP_BY_HOP_CONNECTION_HEADERS, '') +
+                            '\r\nConnection: close' +
+                            content.substring(headerEndIndex)
 
                     // Overwrite proxy host with destination one.
                     content = content.replace(
@@ -847,6 +874,53 @@ export const loadConfiguration = async (
     return result
 }
 /**
+ * Reads the complete body of given parsed request and stores the raw request
+ * (reconstructed header followed by the body) into its socket buffer. Only
+ * this request's data is stored, so data of further requests sent on the same
+ * connection can never be forwarded along with it.
+ * @param request - Parsed incoming request.
+ * @returns A promise resolving to the buffered request.
+ */
+export const bufferRequest = async (
+    request: HTTPServerRequest
+): Promise<BufferedHTTPServerRequest> => {
+    const chunks: Array<Buffer> = []
+    for await (const chunk of request)
+        chunks.push(chunk as Buffer)
+    const body: Buffer = Buffer.concat(chunks)
+
+    /*
+        NOTE: Node removes the chunked transfer encoding from the body, so the
+        body has to be announced with its length instead.
+    */
+    const chunked = Boolean(request.headers['transfer-encoding'])
+    let header =
+        `${request.method} ${request.url} ` +
+        `HTTP/${request.httpVersion}\r\n`
+    for (let index = 0; index < request.rawHeaders.length; index += 2) {
+        const name: string = request.rawHeaders[index]
+        if (
+            chunked &&
+            ['content-length', 'transfer-encoding'].includes(
+                name.toLowerCase()
+            )
+        )
+            continue
+
+        header += `${name}: ${request.rawHeaders[index + 1]}\r\n`
+    }
+    if (chunked)
+        header += `Content-Length: ${String(body.length)}\r\n`
+
+    const bufferedRequest = request as BufferedHTTPServerRequest
+    bufferedRequest.socket.buffer = {
+        data: [Buffer.from(`${header}\r\n`), ...(body.length ? [body] : [])],
+        finished: true
+    }
+
+    return bufferedRequest
+}
+/**
  * Waits until given request is fully buffered, determines its forwarder,
  * applies the forwarder's state apis and forwards the request.
  * @param request - Buffered client request.
@@ -903,6 +977,17 @@ export const handleRequest = async (
             )
     } catch (error) {
         void log.error(error)
+
+        // NOTE: Tell the client if nothing has been answered yet.
+        if (
+            response.headersSent ||
+            (response.socket as null | Partial<Socket>)?.bytesWritten
+        )
+            (response.socket as null | Socket)?.destroy()
+        else {
+            response.statusCode = 502
+            response.end()
+        }
     }
 
     void log.info(
@@ -922,20 +1007,47 @@ export const createServer = (
     forwarders: ResolvedForwarders =
     resolveForwarders(configuration.forwarders)
 ): Server => {
+    /*
+        NOTE: Backend responses are written to the client connection as they
+        are, so a connection can only serve one request. Further requests on
+        the same connection (keep-alive or pipelined) are never forwarded.
+    */
+    const usedSockets = new WeakSet<Socket>()
     /**
-     * Delegates incoming requests to the request handler.
+     * Buffers incoming requests and delegates them to the request handler.
      * @param request - Incoming request.
      * @param response - Response to the client.
      */
     const onIncomingMessage = (
         request: HTTPServerRequest, response: HTTPServerResponse
     ): void => {
-        void handleRequest(
-            request as BufferedHTTPServerRequest,
-            response,
-            forwarders,
-            configuration.parseBody
-        )
+        if (usedSockets.has(request.socket)) {
+            void log.warn(
+                'Ignore further request on the same connection:',
+                `${request.method} ${request.url}`
+            )
+
+            return
+        }
+        usedSockets.add(request.socket)
+
+        // NOTE: Directly answered requests have to close the connection too.
+        response.setHeader('Connection', 'close')
+
+        bufferRequest(request)
+            .then((bufferedRequest: BufferedHTTPServerRequest) =>
+                handleRequest(
+                    bufferedRequest,
+                    response,
+                    forwarders,
+                    configuration.parseBody
+                )
+            )
+            .catch((error: unknown): void => {
+                void log.error('Failed reading request:', error)
+
+                request.socket.destroy()
+            })
     }
 
     const secure = Boolean(
@@ -997,30 +1109,10 @@ export const createServer = (
         (socket: BufferedSocket): void => {
             server.sockets.push(socket)
 
-            socket.buffer = {
-                data: [],
-                finished: false
-            }
-            socket.on('data', (data: Buffer) => {
-                socket.buffer.data.push(data)
-            })
-            for (const name of [
-                'done', 'finish', 'writableEnded', 'writableFinished'
-            ])
-                socket.on(name, () => {
-                    socket.buffer.finished = true
-                })
-            /*
-                NOTE: Workaround since none of the events above trigger before
-                responding to client occurred.
-            */
-            void timeout(() => {
-                socket.buffer.finished = true
-            })
+            // NOTE: Filled per request by "bufferRequest".
+            socket.buffer = {data: [], finished: false}
 
             socket.on('close', () => {
-                socket.buffer.finished = true
-
                 server.sockets.splice(server.sockets.indexOf(socket), 1)
             })
         }

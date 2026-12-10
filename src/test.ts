@@ -25,7 +25,9 @@ import type {
     ResolvedHeaderTransformation
 } from './type'
 
-import {copy, importFilesystemAPI, UTILITY_SCOPE_VALUES} from 'clientnode'
+import {
+    copy, importFilesystemAPI, timeout, UTILITY_SCOPE_VALUES
+} from 'clientnode'
 import {testEach} from 'clientnode/test-helper'
 import {mkdtemp, readFile, rm, writeFile} from 'fs/promises'
 import {createServer as createHTTPServer} from 'http'
@@ -630,7 +632,9 @@ describe('helper', (): void => {
 
                 await reverseProxyBufferedRequest(
                     createRequest([
-                        'GET / HTTP/1.0\r\nHost: proxy\r\n\r\n', 'second'
+                        'GET / HTTP/1.0\r\nHost: proxy\r\n' +
+                        'Connection: keep-alive\r\n\r\n',
+                        'second'
                     ]),
                     createResponse(clientSocket),
                     createForwarder({
@@ -652,8 +656,9 @@ describe('helper', (): void => {
                     'HTTP/1.1 200 OK\r\nx-backend: no\r\n\r\nbody'
                 )
                 expect(received).toStrictEqual([
+                    // NOTE: Backend connections serve one request only.
                     `GET / HTTP/1.0\r\nHost: ${HOST}:${String(port)}` +
-                    '\r\nx-added: yes\r\n\r\nsecond'
+                    '\r\nConnection: close\r\nx-added: yes\r\n\r\nsecond'
                 ])
             }
         )
@@ -866,9 +871,10 @@ describe('helper', (): void => {
                     request.socket.buffer.finished = true
                 })
 
+                const response = createResponse()
                 await expect(handleRequest(
                     request,
-                    createResponse(),
+                    response,
                     {test: createForwarder({
                         host: HOST,
                         port: await getClosedPort(),
@@ -884,6 +890,9 @@ describe('helper', (): void => {
                 expect(logErrorSpy).toHaveBeenNthCalledWith(
                     2, ANY_ERROR
                 )
+                // NOTE: The client gets an answer.
+                expect(response.statusCode).toStrictEqual(502)
+                expect(response.endMock).toHaveBeenCalled()
             }
         )
     })
@@ -1052,6 +1061,165 @@ describe('helper', (): void => {
                 expect(content).toMatch(/backend$/)
             }
         )
+        describe('request isolation', (): void => {
+            const receivedRequests: Array<string> = []
+            let backendPort = 0
+
+            beforeEach(async (): Promise<void> => {
+                receivedRequests.length = 0
+
+                const backend = createHTTPServer((request, response): void => {
+                    let body = ''
+                    request.on('data', (data: Buffer): void => {
+                        body += data.toString()
+                    })
+                    request.on('end', (): void => {
+                        receivedRequests.push(
+                            `${request.method as string} ` +
+                            (request.url as string) +
+                            (body ? ` ${body}` : '')
+                        )
+                        response.end(`backend: ${request.url as string}`)
+                    })
+                })
+                closeServerAfterTest(backend)
+                await new Promise<void>((resolve): void => {
+                    backend.listen(0, HOST, resolve)
+                })
+                backendPort = (backend.address() as AddressInfo).port
+            })
+
+            /**
+             * Starts a proxy forwarding to the test backend which blocks
+             * requests to "/admin".
+             * @param port - Backend port to forward to.
+             * @returns A promise resolving to the proxy's port.
+             */
+            const startProxy = async (
+                port: number = backendPort
+            ): Promise<number> => {
+                const server = createServer(getConfiguration({forwarders: {
+                    base: {
+                        ...BASE_CONFIGURATION.forwarders.base,
+                        host: HOST,
+                        port,
+                        stateAPIs: [],
+                        tls: false
+                    },
+                    backend: {stateAPIs: [{
+                        expressions: {
+                            pre: 'request.url === "/admin" ? 403 : false'
+                        },
+                        name: 'guard'
+                    }]}
+                }}))
+                cleanups.push(server.stop)
+                await server.start()
+
+                return (server.instance.address() as AddressInfo).port
+            }
+            /**
+             * Sends given raw chunks to given port and collects the answer
+             * until the connection gets closed (or a timeout occurs).
+             * @param port - Port to connect to.
+             * @param chunks - Raw chunks to send one after another.
+             * @returns A promise resolving to the received content.
+             */
+            const send = (
+                port: number, chunks: Array<string>
+            ): Promise<string> => new Promise((resolve): void => {
+                const client = connect(port, HOST)
+                let content = ''
+                client.on('data', (data: Buffer): void => {
+                    content += data.toString()
+                })
+                client.on('error', (): void => {
+                    // Ignore connection resets.
+                })
+                const timer = setTimeout((): void => {
+                    client.destroy()
+                    resolve(`${content}[timeout]`)
+                }, 1000)
+                client.on('close', (): void => {
+                    clearTimeout(timer)
+                    resolve(content)
+                })
+
+                void (async (): Promise<void> => {
+                    for (const chunk of chunks) {
+                        client.write(chunk)
+                        await timeout(50)
+                    }
+                })()
+            })
+
+            test(
+                'does not forward pipelined requests',
+                async (): Promise<void> => {
+                    const content = await send(await startProxy(), [
+                        'GET /public HTTP/1.1\r\nHost: proxy\r\n\r\n' +
+                        'GET /admin HTTP/1.1\r\nHost: proxy\r\n\r\n'
+                    ])
+
+                    expect(content).toMatch(/^HTTP\/1\.1 200 OK\r\n/)
+                    expect(content).toMatch(/backend: \/public$/)
+                    expect(receivedRequests).toStrictEqual(['GET /public'])
+                }
+            )
+            test(
+                'forwards body chunks arriving later',
+                async (): Promise<void> => {
+                    const content = await send(await startProxy(), [
+                        'POST /data HTTP/1.1\r\nHost: proxy\r\n' +
+                        'Content-Length: 4\r\n\r\n',
+                        'late'
+                    ])
+
+                    expect(content).toMatch(/backend: \/data$/)
+                    expect(receivedRequests).toStrictEqual(['POST /data late'])
+                }
+            )
+            test('forwards chunked bodies', async (): Promise<void> => {
+                const content = await send(await startProxy(), [
+                    'POST /data HTTP/1.1\r\nHost: proxy\r\n' +
+                    'Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n',
+                    '0\r\n\r\n'
+                ])
+
+                expect(content).toMatch(/backend: \/data$/)
+                expect(receivedRequests).toStrictEqual(['POST /data hello'])
+            })
+            test(
+                'answers and closes keep-alive connections',
+                async (): Promise<void> => {
+                    const port = await startProxy()
+
+                    const content = await send(port, [
+                        'GET /first HTTP/1.1\r\nHost: proxy\r\n\r\n'
+                    ])
+                    expect(content).toMatch(/^HTTP\/1\.1 200 OK\r\n/)
+                    expect(content).toMatch(/backend: \/first$/)
+
+                    // NOTE: Blocked requests are closed as well.
+                    expect(await send(port, [
+                        'GET /admin HTTP/1.1\r\nHost: proxy\r\n\r\n'
+                    ])).toMatch(/^HTTP\/1\.1 403 Forbidden\r\n/)
+
+                    expect(receivedRequests).toStrictEqual(['GET /first'])
+                }
+            )
+            test(
+                'answers 502 if backend is not reachable',
+                async (): Promise<void> => {
+                    const content = await send(
+                        await startProxy(await getClosedPort()),
+                        ['GET / HTTP/1.1\r\nHost: proxy\r\n\r\n']
+                    )
+
+                    expect(content).toMatch(/^HTTP\/1\.1 502 Bad Gateway\r\n/)
+                }
+            )
+        })
         test('stop closes open connections', async (): Promise<void> => {
             const server = createServer(getConfiguration())
             cleanups.push(server.stop)
