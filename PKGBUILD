@@ -11,7 +11,7 @@
 # See https://creativecommons.org/licenses/by/4.0/deed.de
 # endregion
 pkgname=reverse-proxy-middleware
-pkgver=0.0.151
+pkgver=0.0.152
 pkgrel=1
 pkgdesc='A reverse proxy blocking bot requests.'
 arch=(any)
