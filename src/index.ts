@@ -53,8 +53,14 @@ if (import.meta.main) {
     void server.start()
 
     for (const name of CLOSE_EVENT_NAMES)
-        process.on(name, () => {
-            void log.info(`\nGot "${name}" signal: stopping server.`)
+        process.on(name, (error?: unknown) => {
+            if (name === 'uncaughtException') {
+                // NOTE: Crashes have to be visible and reported via exit code.
+                void log.error('Uncaught exception: stopping server.', error)
+
+                process.exitCode = 1
+            } else
+                void log.info(`\nGot "${name}" signal: stopping server.`)
 
             void server.stop()
         })

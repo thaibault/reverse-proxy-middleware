@@ -154,6 +154,7 @@ are optional, the second one is meant for secrets. The top level options are:
 - "host" (default empty, meaning all network interfaces): the address to listen on, e.g. "127.0.0.1".<!--deDE:"host" (Standard leer, also alle Netzwerkschnittstellen): die Adresse, auf der gelauscht wird, z. B. "127.0.0.1".--><!--frFR:"host" (vide par défaut, donc toutes les interfaces réseau): l'adresse d'écoute, par exemple "127.0.0.1".-->
 - "forwarders": the backends, see below.<!--deDE:"forwarders": die Backends, siehe unten.--><!--frFR:"forwarders": les backends, voir ci-dessous.-->
 - "parseBody" (default "false"): parses JSON request bodies for expressions.<!--deDE:"parseBody" (Standard "false"): wertet JSON-Anfragekörper für Ausdrücke aus.--><!--frFR:"parseBody" (par défaut "false"): analyse les corps de requête JSON pour les expressions.-->
+- "maximalRequestBodySize" (default "104857600", i.e. 100 MiB): larger request bodies are answered with status code "413". "0" disables the limit.<!--deDE:"maximalRequestBodySize" (Standard "104857600", also 100 MiB): größere Anfragekörper werden mit dem Statuscode "413" beantwortet. "0" schaltet die Grenze ab.--><!--frFR:"maximalRequestBodySize" (par défaut "104857600", soit 100 Mio): les corps de requête plus grands reçoivent le code de statut "413". "0" désactive la limite.-->
 - "logLevel" (default "info"): one of "debug", "info", "warn", "error" and "critical". "debug" logs every forwarded header.<!--deDE:"logLevel" (Standard "info"): einer von "debug", "info", "warn", "error" und "critical". "debug" protokolliert jeden weitergeleiteten Header.--><!--frFR:"logLevel" (par défaut "info"): l'un de "debug", "info", "warn", "error" et "critical". "debug" journalise chaque en-tête transmis.-->
 - "publicKeyPath" and "privateKeyPath": certificate and key files which switch the proxy to HTTPS, see below.<!--deDE:"publicKeyPath" und "privateKeyPath": Zertifikats- und Schlüsseldatei, die den Proxy auf HTTPS umstellen, siehe unten.--><!--frFR:"publicKeyPath" et "privateKeyPath": fichiers de certificat et de clé qui font passer le proxy en HTTPS, voir ci-dessous.-->
 - "nodeServerOptions": further options of the HTTPS server, see [Node.js](https://nodejs.org/api/https.html#httpscreateserveroptions-requestlistener).<!--deDE:"nodeServerOptions": weitere Optionen des HTTPS-Servers, siehe [Node.js](https://nodejs.org/api/https.html#httpscreateserveroptions-requestlistener).--><!--frFR:"nodeServerOptions": autres options du serveur HTTPS, voir [Node.js](https://nodejs.org/api/https.html#httpscreateserveroptions-requestlistener).-->
@@ -451,16 +452,24 @@ The result of each "pre" expression means:
 
 "post" expressions know the same results except "true" and "false". If no
 expression answers the client, the next state API runs and finally the
-request is forwarded.
+request is forwarded. An expression (or "urlExpression" and
+"useExpression") which throws an error answers the client with status code
+"500", so a failing check never lets a request pass.
 <!--deDE:
     "post"-Ausdrücke kennen dieselben Ergebnisse außer "true" und "false".
     Beantwortet kein Ausdruck den Client, läuft die nächste State-API und
-    schließlich wird die Anfrage weitergeleitet.
+    schließlich wird die Anfrage weitergeleitet. Ein Ausdruck (oder
+    "urlExpression" und "useExpression"), der einen Fehler wirft, beantwortet
+    den Client mit dem Statuscode "500", sodass eine fehlschlagende Prüfung
+    nie eine Anfrage durchlässt.
 -->
 <!--frFR:
     Les expressions "post" connaissent les mêmes résultats sauf "true" et
     "false". Si aucune expression ne répond au client, la state API suivante
-    s'exécute et la requête est finalement transmise.
+    s'exécute et la requête est finalement transmise. Une expression (ou
+    "urlExpression" et "useExpression") qui lève une erreur répond au client
+    avec le code de statut "500", de sorte qu'une vérification en échec ne
+    laisse jamais passer une requête.
 -->
 
 <!--|deDE:Basis-Konfigurationen-->

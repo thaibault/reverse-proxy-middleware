@@ -88,9 +88,58 @@ export const EVALUATION_SCOPE_NAMES = [
 ] as const
 
 export const log = new Logger({name: 'reverse-proxy-middleware'})
-// NOTE: Headers controlling the persistence of a connection.
-export const HOP_BY_HOP_CONNECTION_HEADERS =
-    /\r?\n(connection|keep-alive|proxy-connection):[^\r\n]*/gi
+/*
+    NOTE: Headers controlling the persistence of a connection or addressing the
+    proxy itself are never forwarded.
+*/
+export const HOP_BY_HOP_CONNECTION_HEADERS = new RegExp(
+    '\\r?\\n(' +
+    [
+        'connection',
+        'keep-alive',
+        'proxy-authorization',
+        'proxy-connection',
+        'te',
+        'trailer'
+    ].join('|') +
+    '):[^\\r\\n]*',
+    'gi'
+)
+// NOTE: Backend response headers have to be complete within this limit.
+export const MAXIMAL_RESPONSE_HEADER_SIZE = 64 * 1024
+
+/**
+ * Error indicating a request body exceeding the configured maximal size.
+ */
+export class RequestTooLargeError extends Error {
+    /**
+     * Initializes the error with a describing message.
+     * @param maximalSize - Exceeded maximal size in bytes.
+     */
+    constructor(maximalSize: number) {
+        super(
+            'Request body exceeds the maximal size of ' +
+            `${String(maximalSize)} bytes.`
+        )
+        this.name = 'RequestTooLargeError'
+    }
+}
+/**
+ * Determines the end of the http header in given raw message.
+ * @param data - Raw http message (start).
+ * @returns Index after the blank line terminating the header or "-1" if the
+ * header is not complete yet.
+ */
+export const getHeaderEndIndex = (data: Buffer): number => {
+    const indexes: Array<number> = []
+    for (const delimiter of ['\r\n\r\n', '\n\n']) {
+        const index: number = data.indexOf(delimiter)
+        if (index !== -1)
+            indexes.push(index + delimiter.length)
+    }
+
+    return indexes.length ? Math.min(...indexes) : -1
+}
 
 // region forwarder
 /**
@@ -109,6 +158,26 @@ export const applyStateAPIs = async (
     forwarder: ResolvedForwarder
 ): Promise<{result: boolean, scope: EvaluationScopeStateAPIs}> => {
     const stateAPIScope: EvaluationScopeStateAPIs = {}
+    /**
+     * Answers the client with an internal server error. Failing expressions
+     * never let a request pass, since they may guard it.
+     * @param description - Description of the failed expression.
+     * @param error - Thrown error.
+     * @returns Result indicating to not forward the request.
+     */
+    const fail = (
+        description: string, error: unknown
+    ): {result: false, scope: EvaluationScopeStateAPIs} => {
+        void log.error(
+            `Failed running ${description}: answer with status code 500.`,
+            error
+        )
+
+        response.statusCode = 500
+        response.end()
+
+        return {result: false, scope: stateAPIScope}
+    }
 
     let state: EvaluationScopeStateAPI
     for (const stateAPI of forwarder.stateAPIs) {
@@ -135,9 +204,9 @@ export const applyStateAPIs = async (
                     stateAPIScope
                 )
             } catch (error) {
-                void log.warn(
-                    `Failed running pre ${String(index)}. expression of ` +
-                    'state api:',
+                return fail(
+                    `${String(index)}. pre expression of state api ` +
+                    `"${stateAPI.name}"`,
                     error
                 )
             }
@@ -171,9 +240,14 @@ export const applyStateAPIs = async (
 
             let error: Error | null = null
 
+            /*
+                NOTE: The determined url belongs to this request only, so the
+                shared configuration is never mutated.
+            */
+            let url: string | undefined = stateAPI.url
             if (stateAPI.urlExpression)
                 try {
-                    stateAPI.url = stateAPI.urlExpression(
+                    url = stateAPI.urlExpression(
                         ...UTILITY_SCOPE_VALUES,
                         stateAPI.data,
                         null,
@@ -183,17 +257,22 @@ export const applyStateAPIs = async (
                         stateAPIScope
                     )
                 } catch (error) {
-                    void log.warn(`Failed running url expression:`, error)
+                    return fail(
+                        `url expression of state api "${stateAPI.name}"`,
+                        error
+                    )
                 }
+            state.configuration = {...stateAPI, url}
 
             void log.debug(
-                `\nState api configuration is: ${represent(stateAPI)}`
+                '\nState api configuration is:',
+                represent(state.configuration)
             )
 
             try {
-                // @ts-expect-error "stateAPI.url" may not be defined.
-                state.response = await fetch(stateAPI.url, stateAPI.options) as
-                    Response & {data: Mapping<unknown>}
+                state.response = await fetch(
+                    url as string, stateAPI.options
+                ) as Response & {data: Mapping<unknown>}
             } catch (givenError) {
                 error = givenError as Error
 
@@ -230,7 +309,7 @@ export const applyStateAPIs = async (
 
             index = 1
             for (const expression of stateAPI.expressions.post) {
-                let result: APIPostEvaluationResult = null
+                let result: APIPostEvaluationResult
                 try {
                     result = expression(
                         ...UTILITY_SCOPE_VALUES,
@@ -242,9 +321,9 @@ export const applyStateAPIs = async (
                         stateAPIScope
                     )
                 } catch (error) {
-                    void log.warn(
-                        `Failed running ${String(index)}. post ` +
-                        'expression of state api:',
+                    return fail(
+                        `${String(index)}. post expression of state api ` +
+                        `"${stateAPI.name}"`,
                         error
                     )
                 }
@@ -530,11 +609,13 @@ export const addParsedContentToRequest = (
         )
     )
         try {
-            const data: string =
+            const data: Buffer =
                 Buffer.concat(bufferedRequest.socket.buffer.data)
-                    .toString()
-            bufferedRequest.socket.buffer.body =
-                data.replace(/^[\s\S]+\s*\n\s*\n\s*([\s\S]+)$/m, '$1')
+            // NOTE: The body starts after the first blank line.
+            const headerEndIndex: number = getHeaderEndIndex(data)
+            bufferedRequest.socket.buffer.body = headerEndIndex === -1 ?
+                '' :
+                data.subarray(headerEndIndex).toString()
             bufferedRequest.socket.buffer.content =
                 JSON.parse(bufferedRequest.socket.buffer.body) as ParsedContent
         } catch {
@@ -694,16 +775,44 @@ export const reverseProxyBufferedRequest = async (
         ]
 
         // Send data from server back to client.
+        let pendingResponseHeader: Buffer | null = null
         if (forwarder.headerTransformations.retrieve.length) {
-            let headerProcessed = false
-            serverSocket.on('data', (buffer: Buffer): void => {
-                if (headerProcessed) {
-                    clientSocket.write(buffer)
+            /*
+                NOTE: Only the header is transformed. It is collected until
+                complete and the body is passed through untouched (and with
+                backpressure), so binary bodies stay intact.
+            */
+            pendingResponseHeader = Buffer.alloc(0)
+            /**
+             * Collects the backend response header, transforms and sends it
+             * when complete and pipes the remaining response afterwards.
+             * @param buffer - Received chunk.
+             */
+            const onData = (buffer: Buffer): void => {
+                const data: Buffer =
+                    Buffer.concat([pendingResponseHeader as Buffer, buffer])
+                const headerEndIndex: number = getHeaderEndIndex(data)
+
+                if (headerEndIndex === -1) {
+                    if (data.length > MAXIMAL_RESPONSE_HEADER_SIZE) {
+                        pendingResponseHeader = null
+                        serverSocket.destroy(new Error(
+                            'Backend response header exceeds ' +
+                            `${String(MAXIMAL_RESPONSE_HEADER_SIZE)} bytes.`
+                        ))
+                    } else
+                        pendingResponseHeader = data
 
                     return
                 }
 
-                let content: string = buffer.toString()
+                pendingResponseHeader = null
+                serverSocket.pause()
+                serverSocket.off('data', onData)
+
+                // NOTE: Header bytes are represented one to one by "latin1".
+                let content: string =
+                    data.subarray(0, headerEndIndex).toString('latin1')
 
                 void log.info(
                     `\n <=== Got response header from backend:\n\n${content}`
@@ -719,12 +828,15 @@ export const reverseProxyBufferedRequest = async (
                     `\n <<<< Send response header to client:\n\n${content}`
                 )
 
-                clientSocket.write(content)
+                clientSocket.write(Buffer.from(content, 'latin1'))
+                if (data.length > headerEndIndex)
+                    clientSocket.write(data.subarray(headerEndIndex))
 
-                headerProcessed = true
+                serverSocket.pipe(clientSocket)
 
                 resolve()
-            })
+            }
+            serverSocket.on('data', onData)
         } else
             serverSocket.pipe(clientSocket)
 
@@ -743,6 +855,10 @@ export const reverseProxyBufferedRequest = async (
         let connected = false
         serverSocket.on('close', (): void => {
             clientSocket.off('close', onClientClose)
+
+            // NOTE: Forward an incomplete header as it is.
+            if (pendingResponseHeader?.length)
+                clientSocket.write(pendingResponseHeader)
 
             /*
                 NOTE: Each client connection serves exactly one request (see
@@ -769,8 +885,13 @@ export const reverseProxyBufferedRequest = async (
                     )
 
                     if (forwarder.tls)
-                        // NOTE: TLS support was introduced in version 1.1.
-                        content = content.replace(/HTTP\/1\.0/i, 'HTTP/1.1')
+                        /*
+                            NOTE: TLS support was introduced in version 1.1.
+                            Only the request line is changed.
+                        */
+                        content = content.replace(
+                            /^([^\r\n]* )HTTP\/1\.0(\r?\n)/i, '$1HTTP/1.1$2'
+                        )
 
                     /*
                         NOTE: The backend connection is used for this request
@@ -784,11 +905,17 @@ export const reverseProxyBufferedRequest = async (
                             '\r\nConnection: close' +
                             content.substring(headerEndIndex)
 
-                    // Overwrite proxy host with destination one.
-                    content = content.replace(
-                        /(($|\n)host: )[^\r\n]+/i,
-                        `$1${forwarder.host}${portSuffix}`
-                    )
+                    /*
+                        Overwrite proxy host with destination one: Each given
+                        host header is replaced by exactly one.
+                    */
+                    if (/\nhost:/i.test(content))
+                        content = content
+                            .replace(/\r?\nhost:[^\r\n]*/gi, '')
+                            .replace(
+                                /^([^\r\n]*)(\r?\n)/,
+                                `$1$2Host: ${forwarder.host}${portSuffix}$2`
+                            )
 
                     content = transformHeaders(
                         content,
@@ -879,14 +1006,30 @@ export const loadConfiguration = async (
  * this request's data is stored, so data of further requests sent on the same
  * connection can never be forwarded along with it.
  * @param request - Parsed incoming request.
+ * @param maximalBodySize - Maximal number of body bytes to buffer. Larger
+ * bodies reject with a "RequestTooLargeError". Not positive values disable the
+ * limit.
  * @returns A promise resolving to the buffered request.
  */
 export const bufferRequest = async (
-    request: HTTPServerRequest
+    request: HTTPServerRequest, maximalBodySize = 0
 ): Promise<BufferedHTTPServerRequest> => {
+    const limited = maximalBodySize > 0
+    if (
+        limited &&
+        Number(request.headers['content-length'] ?? 0) > maximalBodySize
+    )
+        throw new RequestTooLargeError(maximalBodySize)
+
     const chunks: Array<Buffer> = []
-    for await (const chunk of request)
+    let size = 0
+    for await (const chunk of request) {
+        size += (chunk as Buffer).length
+        if (limited && size > maximalBodySize)
+            throw new RequestTooLargeError(maximalBodySize)
+
         chunks.push(chunk as Buffer)
+    }
     const body: Buffer = Buffer.concat(chunks)
 
     /*
@@ -956,8 +1099,24 @@ export const handleRequest = async (
     if (parseBody)
         addParsedContentToRequest(request)
 
-    const forwarder: null | ResolvedForwarder =
-        determineForwarder(request, response, forwarders)
+    let forwarder: null | ResolvedForwarder
+    try {
+        forwarder = determineForwarder(request, response, forwarders)
+    } catch (error) {
+        /*
+            NOTE: Use expressions may guard requests, so failing ones never
+            let a request pass.
+        */
+        void log.error(
+            'Failed running use expression: answer with status code 500.',
+            error
+        )
+
+        response.statusCode = 500
+        response.end()
+
+        return
+    }
 
     if (forwarder === null) {
         void log.error('No forwarder found for given request:', request)
@@ -1034,7 +1193,7 @@ export const createServer = (
         // NOTE: Directly answered requests have to close the connection too.
         response.setHeader('Connection', 'close')
 
-        bufferRequest(request)
+        bufferRequest(request, configuration.maximalRequestBodySize)
             .then((bufferedRequest: BufferedHTTPServerRequest) =>
                 handleRequest(
                     bufferedRequest,
@@ -1044,6 +1203,18 @@ export const createServer = (
                 )
             )
             .catch((error: unknown): void => {
+                if (
+                    error instanceof RequestTooLargeError &&
+                    !response.headersSent
+                ) {
+                    void log.warn(error.message)
+
+                    response.statusCode = 413
+                    response.end()
+
+                    return
+                }
+
                 void log.error('Failed reading request:', error)
 
                 request.socket.destroy()

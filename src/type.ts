@@ -198,6 +198,8 @@ export interface Configuration {
     port: number
 
     parseBody: boolean
+    // NOTE: Not positive values disable the limit.
+    maximalRequestBodySize: number
     forwarders: Forwarders
 }
 export type ResolvedConfiguration =

@@ -119,6 +119,7 @@
     "host": "",
     "logLevel": "info",
     "nodeServerOptions": {},
+    "maximalRequestBodySize": 104857600,
     "parseBody": false,
     "port": {
       "__evaluate__": "parseInt(environment.PORT ?? '8080')"

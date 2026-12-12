@@ -323,10 +323,7 @@ describe('helper', (): void => {
         test.each([
             [[false, true]],
             [['break', true]],
-            [[null, undefined]],
-            [[() => {
-                throw new Error('test')
-            }]]
+            [[null, undefined]]
         ])(
             'skips request for pre results %p',
             async (pre): Promise<void> => {
@@ -364,6 +361,71 @@ describe('helper', (): void => {
             expect(response.endMock).toHaveBeenCalled()
             expect(fetchSpy).not.toHaveBeenCalled()
         })
+        test.each([
+            [{pre: () => {
+                throw new Error('test')
+            }}, null],
+            [{post: () => {
+                throw new Error('test')
+            }, pre: 'true'}, null],
+            [{pre: 'true'}, () => {
+                throw new Error('test')
+            }]
+        ])(
+            'answers 500 on failing expressions %#',
+            async (expressions, urlExpression): Promise<void> => {
+                fetchSpy.mockResolvedValue(new Response('plain'))
+                const response = createResponse()
+
+                const {result} = await applyStateAPIs(
+                    createRequest(),
+                    response,
+                    createForwarder({stateAPIs: {
+                        expressions,
+                        name: 'test',
+                        url: 'http://test',
+                        ...(urlExpression ? {urlExpression} : {})
+                    }})
+                )
+
+                expect(result).toStrictEqual(false)
+                expect(response.statusCode).toStrictEqual(500)
+                expect(response.endMock).toHaveBeenCalled()
+                expect(logErrorSpy).toHaveBeenCalledTimes(1)
+            }
+        )
+        test(
+            'keeps the configured url between requests',
+            async (): Promise<void> => {
+                fetchSpy.mockImplementation(() =>
+                    Promise.resolve(new Response('plain'))
+                )
+                const forwarder = createForwarder({stateAPIs: {
+                    expressions: {pre: 'true'},
+                    name: 'test',
+                    url: 'http://fallback',
+                    urlExpression: (...parameters: EvaluationParameters) =>
+                        `http://test${(parameters[
+                            UTILITY_SCOPE_VALUES.length + 2
+                        ] as {url: string}).url}`
+                }})
+
+                const {scope} = await applyStateAPIs(
+                    {...createRequest(), url: '/first'} as
+                        unknown as BufferedHTTPServerRequest,
+                    createResponse(),
+                    forwarder
+                )
+
+                expect(fetchSpy).toHaveBeenCalledWith(
+                    'http://test/first', undefined
+                )
+                expect(scope.test.configuration)
+                    .toHaveProperty('url', 'http://test/first')
+                expect(forwarder.stateAPIs[0].url)
+                    .toStrictEqual('http://fallback')
+            }
+        )
         test(
             'runs request and evaluates json response',
             async (): Promise<void> => {
@@ -377,13 +439,7 @@ describe('helper', (): void => {
                     createForwarder({stateAPIs: {
                         data: {path: 'state'},
                         expressions: {
-                            post: [
-                                () => {
-                                    throw new Error('test')
-                                },
-                                post,
-                                skippedPost
-                            ],
+                            post: [() => null, post, skippedPost],
                             pre: [() => null, () => true]
                         },
                         name: 'test',
@@ -451,9 +507,7 @@ describe('helper', (): void => {
                 const forwarder = createForwarder({stateAPIs: {
                     expressions: {post, pre: 'true'},
                     name: 'test',
-                    urlExpression: () => {
-                        throw new Error('test')
-                    }
+                    url: 'http://test'
                 }})
 
                 fetchSpy.mockRejectedValueOnce(new Error('request'))
@@ -491,6 +545,15 @@ describe('helper', (): void => {
         )
         addParsedContentToRequest(invalidRequest)
         expect(invalidRequest.socket.buffer.content).toBeUndefined()
+
+        // NOTE: The body starts after the first blank line.
+        const multilineRequest = createRequest(
+            ['POST / HTTP/1.1\r\nhost: a\r\n\r\n', '{\n\n"a": "\\n\\n"}'],
+            {'content-type': 'application/json'}
+        )
+        addParsedContentToRequest(multilineRequest)
+        expect(multilineRequest.socket.buffer.content)
+            .toStrictEqual({a: '\n\n'})
 
         const plainRequest = createRequest(['GET / HTTP/1.1\r\n\r\n{}'])
         addParsedContentToRequest(plainRequest)
@@ -623,12 +686,35 @@ describe('helper', (): void => {
                     resolve(data.toString())
                 })
             })
+        /**
+         * Reads all data from given socket until it gets ended.
+         * @param socket - Socket to read from.
+         * @returns A promise resolving to the read data.
+         */
+        const readAll = (socket: PassThrough): Promise<Buffer> =>
+            new Promise((resolve): void => {
+                const chunks: Array<Buffer> = []
+                socket.on('data', (data: Buffer): void => {
+                    chunks.push(data)
+                })
+                socket.on('end', (): void => {
+                    resolve(Buffer.concat(chunks))
+                })
+            })
 
         test(
             'forwards with header transformations',
             async (): Promise<void> => {
                 const clientSocket = new PassThrough()
-                const responseContent = readResponse(clientSocket)
+                // NOTE: The test backend keeps its connections open.
+                const responseContent = new Promise<string>((resolve): void => {
+                    let content = ''
+                    clientSocket.on('data', (data: Buffer): void => {
+                        content += data.toString()
+                        if (content.endsWith('body'))
+                            resolve(content)
+                    })
+                })
 
                 await reverseProxyBufferedRequest(
                     createRequest([
@@ -659,6 +745,88 @@ describe('helper', (): void => {
                     // NOTE: Backend connections serve one request only.
                     `GET / HTTP/1.0\r\nHost: ${HOST}:${String(port)}` +
                     '\r\nConnection: close\r\nx-added: yes\r\n\r\nsecond'
+                ])
+            }
+        )
+        test(
+            'transforms split headers and keeps binary bodies',
+            async (): Promise<void> => {
+                const body = Buffer.from([0x1f, 0x8b, 0x08, 0xff, 0x00, 0xe9])
+                const binaryBackend = createNetServer((socket): void => {
+                    socket.once('data', (): void => {
+                        socket.write('HTTP/1.1 200 OK\r\nx-back')
+                        setTimeout((): void => {
+                            socket.end(Buffer.concat([
+                                Buffer.from(
+                                    'end: yes\r\ncontent-length: 6\r\n\r\n'
+                                ),
+                                body
+                            ]))
+                        }, 20)
+                    })
+                })
+                await new Promise<void>((resolve): void => {
+                    binaryBackend.listen(0, HOST, resolve)
+                })
+
+                const clientSocket = new PassThrough()
+                const responseContent = readAll(clientSocket)
+                const finished = reverseProxyBufferedRequest(
+                    createRequest(['GET / HTTP/1.1\r\nhost: proxy\r\n\r\n']),
+                    createResponse(clientSocket),
+                    createForwarder({
+                        headerTransformations: {retrieve: {
+                            source: '"x-backend: yes"',
+                            target: '"x-backend: no"'
+                        }},
+                        host: HOST,
+                        port: (binaryBackend.address() as AddressInfo).port,
+                        tls: false
+                    }),
+                    {}
+                )
+
+                const content = await responseContent
+                await finished
+                await new Promise((resolve): void => {
+                    binaryBackend.close(resolve)
+                })
+
+                expect(content.subarray(0, content.length - 6).toString())
+                    .toStrictEqual(
+                        'HTTP/1.1 200 OK\r\nx-backend: no\r\n' +
+                        'content-length: 6\r\n\r\n'
+                    )
+                expect(content.subarray(content.length - 6))
+                    .toStrictEqual(body)
+            }
+        )
+        test(
+            'replaces every host header and only the request line version',
+            async (): Promise<void> => {
+                const clientSocket = new PassThrough()
+                const responseContent = readResponse(clientSocket)
+
+                const finished = reverseProxyBufferedRequest(
+                    createRequest([
+                        'GET / HTTP/1.1\r\nHost: proxy\r\nX-Note: HTTP/1.0' +
+                        '\r\nhost: evil\r\nProxy-Authorization: secret' +
+                        '\r\n\r\n',
+                        'second'
+                    ]),
+                    createResponse(clientSocket),
+                    createForwarder({host: HOST, port, tls: false}),
+                    {}
+                )
+
+                await responseContent
+                clientSocket.destroy()
+                await finished
+
+                expect(received).toStrictEqual([
+                    `GET / HTTP/1.1\r\nHost: ${HOST}:${String(port)}` +
+                    '\r\nX-Note: HTTP/1.0\r\nConnection: close\r\n\r\n' +
+                    'second'
                 ])
             }
         )
@@ -835,6 +1003,23 @@ describe('helper', (): void => {
                 'No forwarder found for given request:', request
             )
         })
+        test(
+            'answers 500 on failing use expressions',
+            async (): Promise<void> => {
+                const response = createResponse()
+
+                await handleRequest(
+                    createRequest(),
+                    response,
+                    {test: createForwarder({useExpression: () => {
+                        throw new Error('test')
+                    }})}
+                )
+
+                expect(response.statusCode).toStrictEqual(500)
+                expect(response.endMock).toHaveBeenCalled()
+            }
+        )
         test(
             'parses body and applies state apis',
             async (): Promise<void> => {
@@ -1189,6 +1374,42 @@ describe('helper', (): void => {
                 expect(content).toMatch(/backend: \/data$/)
                 expect(receivedRequests).toStrictEqual(['POST /data hello'])
             })
+            test(
+                'answers 413 for too large bodies',
+                async (): Promise<void> => {
+                    const server = createServer(getConfiguration({
+                        forwarders: {
+                            base: {
+                                ...BASE_CONFIGURATION.forwarders.base,
+                                host: HOST,
+                                port: backendPort,
+                                stateAPIs: [],
+                                tls: false
+                            },
+                            backend: {}
+                        },
+                        maximalRequestBodySize: 4
+                    }))
+                    cleanups.push(server.stop)
+                    await server.start()
+                    const {port} = server.instance.address() as AddressInfo
+
+                    expect(await send(port, [
+                        'POST /data HTTP/1.1\r\nHost: proxy\r\n' +
+                        'Content-Length: 5\r\n\r\nhello'
+                    ])).toMatch(/^HTTP\/1\.1 413 Payload Too Large\r\n/)
+                    expect(await send(port, [
+                        'POST /data HTTP/1.1\r\nHost: proxy\r\n' +
+                        'Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n',
+                        '3\r\ndef\r\n0\r\n\r\n'
+                    ])).toMatch(/^HTTP\/1\.1 413 Payload Too Large\r\n/)
+                    expect(await send(port, [
+                        'POST /data HTTP/1.1\r\nHost: proxy\r\n' +
+                        'Content-Length: 4\r\n\r\nfine'
+                    ])).toMatch(/backend: \/data$/)
+                    expect(receivedRequests).toStrictEqual(['POST /data fine'])
+                }
+            )
             test(
                 'answers and closes keep-alive connections',
                 async (): Promise<void> => {
